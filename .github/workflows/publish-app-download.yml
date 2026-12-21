@@ -1,0 +1,54 @@
+name: Publish app download
+
+# When a release is published (or run by hand), copy its APK to the
+# Cloudflare R2 bucket behind https://downloads.divyapatha.com/Divyapathan.apk
+# so the app page's download button always serves the newest version.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish, e.g. v0.1.11'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  copy-to-r2:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      BUCKET: divyapathan-downloads
+      PUBLIC_NAME: Divyapathan.apk
+      R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+    steps:
+      - name: Download the APK from the release
+        run: |
+          mkdir -p dist
+          gh release download "$TAG" --pattern '*.apk' --dir dist --clobber
+          APK=$(ls dist/*.apk | head -n 1)
+          test -n "$APK" || { echo "No .apk found in release $TAG"; exit 1; }
+          mv "$APK" "dist/$PUBLIC_NAME"
+          ls -l dist
+
+      - name: Upload to R2 as Divyapathan.apk
+        run: |
+          pip install --quiet awscli
+          aws s3 cp "dist/$PUBLIC_NAME" "s3://$BUCKET/$PUBLIC_NAME" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --content-type application/vnd.android.package-archive \
+            --cache-control "public, max-age=300"
+
+      - name: Check the public download link
+        run: |
+          EXPECTED=$(stat -c %s "dist/$PUBLIC_NAME")
+          SERVED=$(curl -sIL https://downloads.divyapatha.com/$PUBLIC_NAME | tr -d '\r' | awk -F': ' 'tolower($1)=="content-length"{print $2}' | tail -n 1)
+          echo "expected=$EXPECTED served=$SERVED"
+          test "$SERVED" = "$EXPECTED" || { echo "Public link does not match the uploaded file"; exit 1; }
