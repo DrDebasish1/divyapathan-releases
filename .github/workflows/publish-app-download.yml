@@ -32,7 +32,7 @@ jobs:
       - name: Download the APK from the release
         run: |
           mkdir -p dist
-          gh release download "$TAG" --pattern '*.apk' --dir dist --clobber
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.apk' --dir dist --clobber
           APK=$(ls dist/*.apk | head -n 1)
           test -n "$APK" || { echo "No .apk found in release $TAG"; exit 1; }
           mv "$APK" "dist/$PUBLIC_NAME"
