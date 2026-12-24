@@ -1,8 +1,10 @@
+# Publishes a release: versioned APK + update.json + the stable website download, verified before each step moves on.
+# A release must carry two assets made by make-release-candidate.ps1:
+#   Divyapathan-v<version>.apk   and   update-v<version>.json
+# The workflow checks them against each other, uploads the APK to a version-specific address that is
+# never overwritten, verifies the PUBLIC copy byte for byte, and only then moves the "latest" pointers
+# (update.json first, then the stable Divyapathan.apk the website button uses).
 name: Publish app download
-
-# When a release is published (or run by hand), copy its APK to the
-# Cloudflare R2 bucket behind https://downloads.divyapatha.com/Divyapathan.apk
-# so the app page's download button always serves the newest version.
 
 on:
   release:
@@ -10,45 +12,96 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish, e.g. v0.1.11'
+        description: 'Release tag to publish, e.g. v0.1.13'
         required: true
 
 permissions:
   contents: read
 
 jobs:
-  copy-to-r2:
+  publish:
+    # Drafts never trigger "published"; pre-releases are skipped here too.
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.release.prerelease == false }}
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
       BUCKET: divyapathan-downloads
-      PUBLIC_NAME: Divyapathan.apk
+      BASE: https://downloads.divyapatha.com
       R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
       AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
       AWS_DEFAULT_REGION: auto
     steps:
-      - name: Download the APK from the release
+      - name: Download the release assets
         run: |
           mkdir -p dist
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.apk' --dir dist --clobber
-          APK=$(ls dist/*.apk | head -n 1)
-          test -n "$APK" || { echo "No .apk found in release $TAG"; exit 1; }
-          mv "$APK" "dist/$PUBLIC_NAME"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.apk' --pattern 'update-v*.json' --dir dist --clobber
           ls -l dist
+          test "$(ls dist/*.apk | wc -l)" = 1 || { echo "Expect exactly one APK"; exit 1; }
+          test "$(ls dist/update-v*.json | wc -l)" = 1 || { echo "Expect exactly one update-v*.json"; exit 1; }
 
-      - name: Upload to R2 as Divyapathan.apk
+      - name: Check the APK and the manifest agree (and this is not a downgrade)
+        run: |
+          pip install --quiet androguard
+          python3 - <<'PY'
+          import glob, hashlib, json, os, sys, urllib.request
+          from androguard.core.apk import APK
+          apk_path = glob.glob('dist/*.apk')[0]
+          m = json.load(open(glob.glob('dist/update-v*.json')[0]))
+          tag = os.environ['TAG']; base = os.environ['BASE']
+          def fail(msg): print('REFUSED:', msg); sys.exit(1)
+          if m.get('schemaVersion') != 1: fail('schemaVersion')
+          if m['packageName'] != 'com.divyapatha.divyapatha': fail('packageName')
+          if tag != 'v' + m['versionName']: fail('tag %s does not match versionName %s' % (tag, m['versionName']))
+          name = os.path.basename(apk_path)
+          if name != 'Divyapathan-v%s.apk' % m['versionName']: fail('APK file name')
+          if m['apkUrl'] != '%s/releases/v%s/%s' % (base, m['versionName'], name): fail('apkUrl')
+          data = open(apk_path, 'rb').read()
+          if len(data) != m['apkSizeBytes']: fail('size')
+          if hashlib.sha256(data).hexdigest() != m['sha256']: fail('sha256')
+          a = APK(apk_path)
+          if a.get_package() != m['packageName']: fail('APK package')
+          if int(a.get_androidversion_code()) != m['versionCode']: fail('APK versionCode')
+          if a.get_androidversion_name() != m['versionName']: fail('APK versionName')
+          try:
+              live = json.load(urllib.request.urlopen(base + '/update.json', timeout=20))
+              if m['versionCode'] <= live['versionCode']:
+                  fail('versionCode %d is not higher than the live %d (no downgrades, no re-publishing)' % (m['versionCode'], live['versionCode']))
+          except urllib.error.HTTPError as e:
+              if e.code != 404: raise
+          print('manifest and APK agree: build', m['versionCode'])
+          PY
+
+      - name: Upload the versioned APK (never overwritten)
         run: |
           pip install --quiet awscli
-          aws s3 cp "dist/$PUBLIC_NAME" "s3://$BUCKET/$PUBLIC_NAME" \
-            --endpoint-url "$R2_ENDPOINT" \
+          VER=${TAG#v}; APK=$(ls dist/*.apk); NAME=$(basename "$APK")
+          KEY="releases/v$VER/$NAME"
+          if aws s3api head-object --bucket "$BUCKET" --key "$KEY" --endpoint-url "$R2_ENDPOINT" >/dev/null 2>&1; then
+            echo "$KEY already exists: published versions are immutable"; exit 1
+          fi
+          aws s3 cp "$APK" "s3://$BUCKET/$KEY" --endpoint-url "$R2_ENDPOINT" \
             --content-type application/vnd.android.package-archive \
-            --cache-control "public, max-age=300"
+            --cache-control "public, max-age=31536000, immutable"
+          echo "KEY=$KEY" >> "$GITHUB_ENV"
 
-      - name: Check the public download link
+      - name: Verify the PUBLIC copy of the APK before anything points at it
         run: |
-          EXPECTED=$(stat -c %s "dist/$PUBLIC_NAME")
-          SERVED=$(curl -sIL https://downloads.divyapatha.com/$PUBLIC_NAME | tr -d '\r' | awk -F': ' 'tolower($1)=="content-length"{print $2}' | tail -n 1)
-          echo "expected=$EXPECTED served=$SERVED"
-          test "$SERVED" = "$EXPECTED" || { echo "Public link does not match the uploaded file"; exit 1; }
+          WANT=$(python3 -c "import json,glob;print(json.load(open(glob.glob('dist/update-v*.json')[0]))['sha256'])")
+          GOT=$(curl -sfL "$BASE/$KEY" | sha256sum | cut -d' ' -f1)
+          echo "want=$WANT got=$GOT"; test "$WANT" = "$GOT"
+
+      - name: Move the latest pointers (manifest first, then the website download)
+        run: |
+          aws s3 cp dist/update-v*.json "s3://$BUCKET/update.json" --endpoint-url "$R2_ENDPOINT" \
+            --content-type "application/json; charset=utf-8" --cache-control "public, max-age=300"
+          aws s3 cp "$(ls dist/*.apk)" "s3://$BUCKET/Divyapathan.apk" --endpoint-url "$R2_ENDPOINT" \
+            --content-type application/vnd.android.package-archive --cache-control "public, max-age=300"
+
+      - name: Check what the public now sees
+        run: |
+          WANT=$(python3 -c "import json,glob;print(json.load(open(glob.glob('dist/update-v*.json')[0]))['sha256'])")
+          curl -sfL "$BASE/update.json" | python3 -c "import json,sys;m=json.load(sys.stdin);print('live manifest:',m['versionName'],m['versionCode'])"
+          GOT=$(curl -sfL "$BASE/Divyapathan.apk" | sha256sum | cut -d' ' -f1)
+          test "$WANT" = "$GOT" || { echo "Stable download does not match"; exit 1; }
